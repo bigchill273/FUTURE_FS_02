@@ -14,9 +14,12 @@
     "preview": "next start",
     "clean": "node --input-type=module -e \"import {rmSync} from 'node:fs'; for (const path of ['.next', 'dist', 'server.js']) rmSync(path, {recursive: true, force: true})\"",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/crmLogic.test.ts"
+    "test": "tsx --test src/utils/crmLogic.test.ts",
+    "db:sync-demo": "tsx scripts/sync-demo-to-turso.ts"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "@next/env": "^16.4.6",
     "@tailwindcss/postcss": "^4.3.5",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",

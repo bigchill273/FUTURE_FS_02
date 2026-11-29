@@ -161,11 +161,11 @@ export function clearSessionCookie(request: Request): string {
   return attributes.join('; ');
 }
 
-export function extractAuthContext(request: Request): {
+export async function extractAuthContext(request: Request): Promise<{
   user: AuthUser | null;
   token: string | null;
   source: 'bearer' | 'cookie' | null;
-} {
+}> {
   const authHeader = request.headers.get('authorization') ?? undefined;
   let token: string | null = null;
   let source: 'bearer' | 'cookie' | null = null;
@@ -190,12 +190,12 @@ export function extractAuthContext(request: Request): {
     return { user: null, token: null, source: null };
   }
 
-  const db = getDb();
-  const row = db
+  const db = await getDb();
+  const row = (await db
     .prepare(
       'SELECT id, name, email, company, role, created_at FROM users WHERE id = ?'
     )
-    .get(payload.sub) as
+    .get(payload.sub)) as
     | {
         id: string;
         name: string;

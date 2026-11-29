@@ -66,7 +66,7 @@ A full-stack **Client Lead Management System (Mini CRM)** built with Next.js, Re
 
 - **Frontend**: Next.js App Router, React 19, TypeScript, Tailwind CSS v4, Lucide Icons
 - **Backend**: Next.js App Router Route Handler running on the Node.js runtime
-- **Database**: SQLite via Node.js built-in `node:sqlite` (`DatabaseSync`) stored in `data/crm.db`
+- **Database**: Turso (libSQL) via `@libsql/client`; local demo content is read from `data/crm.db` for one-time sync
 - **Testing**: Node built-in test runner (`node:test`) with `tsx`
 
 ---
@@ -77,7 +77,7 @@ A full-stack **Client Lead Management System (Mini CRM)** built with Next.js, Re
 ├── server/
 │   ├── api.ts                 # API endpoint logic used by the Route Handler
 │   ├── auth.ts                # Scrypt password hashing, HMAC tokens, and cookie helpers
-│   └── db.ts                  # SQLite schema initialization and workspace sample seeding
+│   └── db.ts                  # Turso connection, schema initialization, and demo seeding
 ├── app/
 │   ├── api/[...segments]/route.ts # Native Next.js API Route Handler
 │   ├── layout.tsx             # Root layout, metadata, global styles and providers
@@ -119,8 +119,9 @@ A full-stack **Client Lead Management System (Mini CRM)** built with Next.js, Re
 ## Getting Started
 
 ### Prerequisites
-- **Node.js v22.5+** (Next.js and built-in `node:sqlite`)
+- **Node.js v22.5+** (Next.js and the local demo sync script)
 - **Bun v1.4.4+** (package manager)
+- A Turso database URL and auth token in `LEAD_TURSO_DATABASE_URL` and `LEAD_TURSO_AUTH_TOKEN`
 
 ### 1. Install Dependencies
 ```bash
@@ -138,7 +139,14 @@ bun run dev
 bun run build
 bun run start
 ```
-`bun run start` runs the built Next.js application. The app uses Node.js APIs and SQLite, so it cannot be deployed as a static export.
+`bun run start` runs the built Next.js application using Turso for persistent storage. The app cannot be deployed as a static export.
+
+### Sync the local demo workspace to Turso
+Configure `LEAD_TURSO_DATABASE_URL` and `LEAD_TURSO_AUTH_TOKEN` in `.env.local` (or `.env`), then run:
+```bash
+bun run db:sync-demo
+```
+The script reads only the local `demo-workspace` records and idempotently upserts them into Turso. It does not sync other local user accounts.
 
 ---
 

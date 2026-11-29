@@ -1,26 +1,42 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import {
+  createClient,
+  type Client,
+  type InValue,
+} from '@libsql/client';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'crm.db');
+export class TursoDatabase {
+  constructor(private readonly client: Client) {}
 
-let dbInstance: DatabaseSync | null = null;
-
-export function getDb(): DatabaseSync {
-  if (dbInstance) return dbInstance;
-
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  batch(statements: Array<{ sql: string; args: InValue[] }>) {
+    return this.client.batch(statements, 'write');
   }
 
-  const db = new DatabaseSync(DB_PATH);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
+  prepare(sql: string) {
+    return {
+      get: async <T extends Record<string, unknown>>(
+        ...args: InValue[]
+      ): Promise<T | undefined> => {
+        const result = await this.client.execute({ sql, args });
+        const row = result.rows[0];
+        return row ? ({ ...row } as unknown as T) : undefined;
+      },
+      all: async <T extends Record<string, unknown>>(
+        ...args: InValue[]
+      ): Promise<T[]> => {
+        const result = await this.client.execute({ sql, args });
+        return result.rows.map((row) => ({ ...row }) as unknown as T);
+      },
+      run: async (...args: InValue[]) =>
+        this.client.execute({ sql, args }),
+    };
+  }
+}
 
-    CREATE TABLE IF NOT EXISTS users (
+let dbPromise: Promise<TursoDatabase> | undefined;
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       email TEXT UNIQUE NOT NULL,
@@ -28,9 +44,8 @@ export function getDb(): DatabaseSync {
       company TEXT NOT NULL DEFAULT '',
       role TEXT NOT NULL DEFAULT 'admin',
       created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS leads (
+    )`,
+  `CREATE TABLE IF NOT EXISTS leads (
       id TEXT PRIMARY KEY,
       owner_id TEXT NOT NULL,
       name TEXT NOT NULL,
@@ -44,9 +59,8 @@ export function getDb(): DatabaseSync {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS contacts (
+    )`,
+  `CREATE TABLE IF NOT EXISTS contacts (
       id TEXT PRIMARY KEY,
       owner_id TEXT NOT NULL,
       lead_id TEXT,
@@ -59,9 +73,8 @@ export function getDb(): DatabaseSync {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS notes (
+    )`,
+  `CREATE TABLE IF NOT EXISTS notes (
       id TEXT PRIMARY KEY,
       owner_id TEXT NOT NULL,
       lead_id TEXT,
@@ -71,9 +84,8 @@ export function getDb(): DatabaseSync {
       category TEXT NOT NULL DEFAULT 'General',
       created_at TEXT NOT NULL,
       FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS tasks (
+    )`,
+  `CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY,
       owner_id TEXT NOT NULL,
       lead_id TEXT,
@@ -86,16 +98,51 @@ export function getDb(): DatabaseSync {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
+    )`,
+  'CREATE INDEX IF NOT EXISTS idx_leads_owner ON leads(owner_id)',
+  'CREATE INDEX IF NOT EXISTS idx_contacts_owner ON contacts(owner_id)',
+  'CREATE INDEX IF NOT EXISTS idx_notes_owner ON notes(owner_id)',
+  'CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id)',
+];
+
+async function createDatabase(): Promise<TursoDatabase> {
+  const url =
+    process.env.TURSO_DATABASE_URL ||
+    process.env.LEAD_TURSO_DATABASE_URL ||
+    process.env.LIBSQL_URL;
+  const authToken =
+    process.env.TURSO_AUTH_TOKEN ||
+    process.env.LEAD_TURSO_AUTH_TOKEN ||
+    process.env.LIBSQL_AUTH_TOKEN;
+
+  if (!url || !authToken) {
+    throw new Error(
+      'Turso is not configured. Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.'
     );
+  }
 
-    CREATE INDEX IF NOT EXISTS idx_leads_owner ON leads(owner_id);
-    CREATE INDEX IF NOT EXISTS idx_contacts_owner ON contacts(owner_id);
-    CREATE INDEX IF NOT EXISTS idx_notes_owner ON notes(owner_id);
-    CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_id);
-  `);
+  const client = createClient({ url, authToken });
+  const db = new TursoDatabase(client);
+  try {
+    await client.execute('PRAGMA foreign_keys = ON');
+    for (const statement of SCHEMA) {
+      await client.execute(statement);
+    }
+    return db;
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+}
 
-  dbInstance = db;
-  return db;
+export function getDb(): Promise<TursoDatabase> {
+  if (!dbPromise) {
+    dbPromise = createDatabase().catch((error: unknown) => {
+      dbPromise = undefined;
+      throw error;
+    });
+  }
+  return dbPromise;
 }
 
 function relativeIso(daysOffset: number, hourOffset = 1): string {
@@ -109,11 +156,14 @@ function relativeDate(daysOffset: number): string {
   return date.toISOString().slice(0, 10);
 }
 
-export function seedWorkspaceData(db: DatabaseSync, ownerId: string): void {
-  const existing = db
+export async function seedWorkspaceData(
+  db: TursoDatabase,
+  ownerId: string
+): Promise<void> {
+  const existing = await db
     .prepare('SELECT COUNT(*) AS cnt FROM leads WHERE owner_id = ?')
-    .get(ownerId) as { cnt: number };
-  if (existing && existing.cnt > 0) return;
+    .get(ownerId) as { cnt: number | bigint } | undefined;
+  if (existing && Number(existing.cnt) > 0) return;
 
   const leadIds = {
     clara: crypto.randomUUID(),
@@ -247,7 +297,7 @@ export function seedWorkspaceData(db: DatabaseSync, ownerId: string): void {
   ];
 
   for (const row of seedLeads) {
-    insertLead.run(...row);
+    await insertLead.run(...row);
   }
 
   const contactIds = {
@@ -332,7 +382,7 @@ export function seedWorkspaceData(db: DatabaseSync, ownerId: string): void {
   ];
 
   for (const row of seedContacts) {
-    insertContact.run(...row);
+    await insertContact.run(...row);
   }
 
   const insertNote = db.prepare(`
@@ -404,7 +454,7 @@ export function seedWorkspaceData(db: DatabaseSync, ownerId: string): void {
   ];
 
   for (const row of seedNotes) {
-    insertNote.run(...row);
+    await insertNote.run(...row);
   }
 
   const insertTask = db.prepare(`
@@ -494,6 +544,63 @@ export function seedWorkspaceData(db: DatabaseSync, ownerId: string): void {
   ];
 
   for (const row of seedTasks) {
-    insertTask.run(...row);
+    await insertTask.run(...row);
   }
+}
+
+export async function ensureDemoWorkspace() {
+  const db = await getDb();
+  const demoId = 'demo-workspace';
+  const existing = await db
+    .prepare(
+      'SELECT id, name, email, company, role, created_at FROM users WHERE id = ?'
+    )
+    .get(demoId) as
+    | {
+        id: string;
+        name: string;
+        email: string;
+        company: string;
+        role: string;
+        created_at: string;
+      }
+    | undefined;
+
+  if (existing) {
+    await seedWorkspaceData(db, existing.id);
+    return {
+      id: existing.id,
+      name: existing.name,
+      email: existing.email,
+      company: existing.company,
+      role: existing.role,
+      createdAt: existing.created_at,
+    };
+  }
+
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT INTO users (id, name, email, password_hash, company, role, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      demoId,
+      'Alex Mercer',
+      'demo-workspace@leadledger.local',
+      '',
+      'Northstar Digital Studio',
+      'demo',
+      now
+    );
+  await seedWorkspaceData(db, demoId);
+
+  return {
+    id: demoId,
+    name: 'Alex Mercer',
+    email: 'demo-workspace@leadledger.local',
+    company: 'Northstar Digital Studio',
+    role: 'demo',
+    createdAt: now,
+  };
 }

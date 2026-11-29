@@ -8,7 +8,7 @@ import {
   signSessionToken,
   verifyPassword,
 } from './auth';
-import { getDb, seedWorkspaceData } from './db';
+import { ensureDemoWorkspace, getDb, seedWorkspaceData } from './db';
 
 const VALID_STATUSES = new Set([
   'new',
@@ -110,62 +110,6 @@ function mapTaskRow(row: Record<string, unknown>) {
   };
 }
 
-function ensureDemoWorkspaceUser() {
-  const db = getDb();
-  const demoId = 'demo-workspace';
-  const existing = db
-    .prepare(
-      'SELECT id, name, email, company, role, created_at FROM users WHERE id = ?'
-    )
-    .get(demoId) as
-    | {
-        id: string;
-        name: string;
-        email: string;
-        company: string;
-        role: string;
-        created_at: string;
-      }
-    | undefined;
-
-  if (existing) {
-    seedWorkspaceData(db, existing.id);
-    return {
-      id: existing.id,
-      name: existing.name,
-      email: existing.email,
-      company: existing.company,
-      role: existing.role,
-      createdAt: existing.created_at,
-    };
-  }
-
-  const now = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO users (id, name, email, password_hash, company, role, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    demoId,
-    'Alex Mercer',
-    'demo-workspace@leadledger.local',
-    '',
-    'Northstar Digital Studio',
-    'demo',
-    now
-  );
-
-  seedWorkspaceData(db, demoId);
-
-  return {
-    id: demoId,
-    name: 'Alex Mercer',
-    email: 'demo-workspace@leadledger.local',
-    company: 'Northstar Digital Studio',
-    role: 'demo',
-    createdAt: now,
-  };
-}
-
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
@@ -194,11 +138,11 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
     : {};
 }
 
-function getAuthenticatedUser(
+async function getAuthenticatedUser(
   request: Request,
   mutation: boolean
-): { id: string } | Response {
-  const { user, source } = extractAuthContext(request);
+): Promise<{ id: string } | Response> {
+  const { user, source } = await extractAuthContext(request);
   if (!user || !source) {
     return json({ error: 'Authentication required' }, 401);
   }
@@ -218,13 +162,14 @@ function isResponse(value: { id: string } | Response): value is Response {
   return value instanceof Response;
 }
 
-function ownsRelatedRecord(
+async function ownsRelatedRecord(
   table: 'leads' | 'contacts' | 'tasks',
   id: string,
   ownerId: string
-): boolean {
+): Promise<boolean> {
+  const db = await getDb();
   return Boolean(
-    getDb()
+    await db
       .prepare(`SELECT id FROM ${table} WHERE id = ? AND owner_id = ?`)
       .get(id, ownerId)
   );
@@ -236,7 +181,7 @@ async function handleAuth(
   method: string
 ): Promise<Response | null> {
   if (action === 'session' && method === 'GET') {
-    const { user } = extractAuthContext(request);
+    const { user } = await extractAuthContext(request);
     if (!user) {
       return json({ authenticated: false, user: null, token: null });
     }
@@ -270,8 +215,8 @@ async function handleAuth(
       );
     }
 
-    const db = getDb();
-    if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+    const db = await getDb();
+    if (await db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
       return json(
         { error: 'An account with this email already exists.' },
         409
@@ -281,7 +226,7 @@ async function handleAuth(
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const normalizedCompany = company || 'My Workspace';
-    db.prepare(
+    await db.prepare(
       `INSERT INTO users (id, name, email, password_hash, company, role, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     ).run(
@@ -293,7 +238,7 @@ async function handleAuth(
       'admin',
       now
     );
-    if (seedSample) seedWorkspaceData(db, id);
+    if (seedSample) await seedWorkspaceData(db, id);
 
     const user = {
       id,
@@ -321,11 +266,12 @@ async function handleAuth(
       return json({ error: 'Email and password are required.' }, 400);
     }
 
-    const row = getDb()
+    const db = await getDb();
+    const row = (await db
       .prepare(
         'SELECT id, name, email, password_hash, company, role, created_at FROM users WHERE email = ?'
       )
-      .get(email) as
+      .get(email)) as
       | {
           id: string;
           name: string;
@@ -356,7 +302,7 @@ async function handleAuth(
   }
 
   if (action === 'demo' && method === 'POST') {
-    const user = ensureDemoWorkspaceUser();
+    const user = await ensureDemoWorkspace();
     const token = signSessionToken(user.id);
     return json({ user, token }, 200, {
       'Set-Cookie': setSessionCookie(request, token),
@@ -379,20 +325,20 @@ async function handlePublic(
 ): Promise<Response | null> {
   if (resource === 'workspace' && method === 'GET') {
     const requestedId = new URL(request.url).searchParams.get('w')?.trim() ?? '';
-    const db = getDb();
+    const db = await getDb();
 
     let target: { id: string; company: string } | undefined;
     if (requestedId) {
-      target = db
+      target = (await db
         .prepare('SELECT id, company FROM users WHERE id = ?')
-        .get(requestedId) as { id: string; company: string } | undefined;
+        .get(requestedId)) as { id: string; company: string } | undefined;
     }
     if (!target) {
-      const { user } = extractAuthContext(request);
+      const { user } = await extractAuthContext(request);
       if (user) target = { id: user.id, company: user.company };
     }
     if (!target) {
-      const demo = ensureDemoWorkspaceUser();
+      const demo = await ensureDemoWorkspace();
       target = { id: demo.id, company: demo.company };
     }
 
@@ -428,23 +374,23 @@ async function handlePublic(
       return json({ error: 'Please provide a valid email address.' }, 400);
     }
 
-    const db = getDb();
+    const db = await getDb();
     let targetOwnerId = '';
     if (workspaceId) {
-      const found = db
+      const found = (await db
         .prepare('SELECT id FROM users WHERE id = ?')
-        .get(workspaceId) as { id: string } | undefined;
+        .get(workspaceId)) as { id: string } | undefined;
       if (found) targetOwnerId = found.id;
     }
     if (!targetOwnerId) {
-      const { user } = extractAuthContext(request);
+      const { user } = await extractAuthContext(request);
       if (user) targetOwnerId = user.id;
     }
-    if (!targetOwnerId) targetOwnerId = ensureDemoWorkspaceUser().id;
+    if (!targetOwnerId) targetOwnerId = (await ensureDemoWorkspace()).id;
 
     const leadId = crypto.randomUUID();
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO leads (id, owner_id, name, email, phone, company, source, status, value, priority, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
@@ -463,7 +409,7 @@ async function handlePublic(
     );
 
     if (message) {
-      db.prepare(
+      await db.prepare(
         `INSERT INTO notes (id, owner_id, lead_id, contact_id, title, content, category, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
@@ -493,12 +439,12 @@ async function handleLeads(
   action: string | undefined,
   method: string
 ): Promise<Response | null> {
-  const auth = getAuthenticatedUser(request, method !== 'GET');
+  const auth = await getAuthenticatedUser(request, method !== 'GET');
   if (isResponse(auth)) return auth;
-  const db = getDb();
+  const db = await getDb();
 
   if (!id && method === 'GET') {
-    const rows = db
+    const rows = await db
       .prepare('SELECT * FROM leads WHERE owner_id = ? ORDER BY created_at DESC')
       .all(auth.id) as Record<string, unknown>[];
     return json({ leads: rows.map(mapLeadRow) });
@@ -537,7 +483,7 @@ async function handleLeads(
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO leads (id, owner_id, name, email, phone, company, source, status, value, priority, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
@@ -554,35 +500,35 @@ async function handleLeads(
       now,
       now
     );
-    const created = db
+    const created = (await db
       .prepare('SELECT * FROM leads WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     return json({ lead: mapLeadRow(created) }, 201);
   }
 
-  if (!id || !ownsRelatedRecord('leads', id, auth.id)) {
+  if (!id || !(await ownsRelatedRecord('leads', id, auth.id))) {
     return json({ error: 'Lead not found.' }, 404);
   }
 
   if (action === 'convert' && method === 'POST') {
-    const lead = db
+    const lead = (await db
       .prepare('SELECT * FROM leads WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       'UPDATE leads SET status = ?, updated_at = ? WHERE id = ? AND owner_id = ?'
     ).run('converted', now, id, auth.id);
 
-    let contact = db
+    let contact = (await db
       .prepare(
         'SELECT * FROM contacts WHERE (lead_id = ? OR email = ?) AND owner_id = ?'
       )
-      .get(id, String(lead.email), auth.id) as
+      .get(id, String(lead.email), auth.id)) as
       | Record<string, unknown>
       | undefined;
     if (!contact) {
       const contactId = crypto.randomUUID();
-      db.prepare(
+      await db.prepare(
         `INSERT INTO contacts (id, owner_id, lead_id, name, email, phone, company, role_title, location, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
@@ -598,14 +544,14 @@ async function handleLeads(
         now,
         now
       );
-      contact = db
+      contact = (await db
         .prepare('SELECT * FROM contacts WHERE id = ? AND owner_id = ?')
-        .get(contactId, auth.id) as Record<string, unknown>;
+        .get(contactId, auth.id)) as Record<string, unknown>;
     }
 
-    const updatedLead = db
+    const updatedLead = (await db
       .prepare('SELECT * FROM leads WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     return json({
       lead: mapLeadRow(updatedLead),
       contact: mapContactRow(contact),
@@ -613,9 +559,9 @@ async function handleLeads(
   }
 
   if (method === 'PATCH') {
-    const existing = db
+    const existing = (await db
       .prepare('SELECT * FROM leads WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     const body = await readBody(request);
     const name =
       typeof body.name === 'string' ? body.name.trim() : String(existing.name);
@@ -657,7 +603,7 @@ async function handleLeads(
     }
 
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       `UPDATE leads
        SET name = ?, email = ?, phone = ?, company = ?, source = ?, status = ?, value = ?, priority = ?, updated_at = ?
        WHERE id = ? AND owner_id = ?`
@@ -674,21 +620,21 @@ async function handleLeads(
       id,
       auth.id
     );
-    const updated = db
+    const updated = (await db
       .prepare('SELECT * FROM leads WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     return json({ lead: mapLeadRow(updated) });
   }
 
   if (method === 'DELETE') {
-    db.prepare('DELETE FROM leads WHERE id = ? AND owner_id = ?').run(
+    await db.prepare('DELETE FROM leads WHERE id = ? AND owner_id = ?').run(
       id,
       auth.id
     );
-    db.prepare(
+    await db.prepare(
       'DELETE FROM notes WHERE lead_id = ? AND contact_id IS NULL AND owner_id = ?'
     ).run(id, auth.id);
-    db.prepare(
+    await db.prepare(
       'DELETE FROM tasks WHERE lead_id = ? AND contact_id IS NULL AND owner_id = ?'
     ).run(id, auth.id);
     return json({ ok: true });
@@ -702,12 +648,12 @@ async function handleContacts(
   id: string | undefined,
   method: string
 ): Promise<Response | null> {
-  const auth = getAuthenticatedUser(request, method !== 'GET');
+  const auth = await getAuthenticatedUser(request, method !== 'GET');
   if (isResponse(auth)) return auth;
-  const db = getDb();
+  const db = await getDb();
 
   if (!id && method === 'GET') {
-    const rows = db
+    const rows = await db
       .prepare('SELECT * FROM contacts WHERE owner_id = ? ORDER BY updated_at DESC')
       .all(auth.id) as Record<string, unknown>[];
     return json({ contacts: rows.map(mapContactRow) });
@@ -735,13 +681,13 @@ async function handleContacts(
     if (!isValidEmail(email)) {
       return json({ error: 'Valid email address is required.' }, 400);
     }
-    if (leadId && !ownsRelatedRecord('leads', leadId, auth.id)) {
+    if (leadId && !(await ownsRelatedRecord('leads', leadId, auth.id))) {
       return json({ error: 'Linked lead not found.' }, 404);
     }
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO contacts (id, owner_id, lead_id, name, email, phone, company, role_title, location, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
@@ -757,20 +703,20 @@ async function handleContacts(
       now,
       now
     );
-    const created = db
+    const created = (await db
       .prepare('SELECT * FROM contacts WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     return json({ contact: mapContactRow(created) }, 201);
   }
 
-  if (!id || !ownsRelatedRecord('contacts', id, auth.id)) {
+  if (!id || !(await ownsRelatedRecord('contacts', id, auth.id))) {
     return json({ error: 'Contact not found.' }, 404);
   }
 
   if (method === 'PATCH') {
-    const existing = db
+    const existing = (await db
       .prepare('SELECT * FROM contacts WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     const body = await readBody(request);
     const name =
       typeof body.name === 'string' ? body.name.trim() : String(existing.name);
@@ -803,19 +749,19 @@ async function handleContacts(
     }
 
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       `UPDATE contacts
        SET name = ?, email = ?, phone = ?, company = ?, role_title = ?, location = ?, updated_at = ?
        WHERE id = ? AND owner_id = ?`
     ).run(name, email, phone, company, roleTitle, location, now, id, auth.id);
-    const updated = db
+    const updated = (await db
       .prepare('SELECT * FROM contacts WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     return json({ contact: mapContactRow(updated) });
   }
 
   if (method === 'DELETE') {
-    db.prepare('DELETE FROM contacts WHERE id = ? AND owner_id = ?').run(
+    await db.prepare('DELETE FROM contacts WHERE id = ? AND owner_id = ?').run(
       id,
       auth.id
     );
@@ -830,12 +776,12 @@ async function handleNotes(
   id: string | undefined,
   method: string
 ): Promise<Response | null> {
-  const auth = getAuthenticatedUser(request, method !== 'GET');
+  const auth = await getAuthenticatedUser(request, method !== 'GET');
   if (isResponse(auth)) return auth;
-  const db = getDb();
+  const db = await getDb();
 
   if (!id && method === 'GET') {
-    const rows = db
+    const rows = await db
       .prepare('SELECT * FROM notes WHERE owner_id = ? ORDER BY created_at DESC')
       .all(auth.id) as Record<string, unknown>[];
     return json({ notes: rows.map(mapNoteRow) });
@@ -861,30 +807,30 @@ async function handleNotes(
     if (!content) {
       return json({ error: 'Note content is required.' }, 400);
     }
-    if (leadId && !ownsRelatedRecord('leads', leadId, auth.id)) {
+    if (leadId && !(await ownsRelatedRecord('leads', leadId, auth.id))) {
       return json({ error: 'Linked lead not found.' }, 404);
     }
-    if (contactId && !ownsRelatedRecord('contacts', contactId, auth.id)) {
+    if (contactId && !(await ownsRelatedRecord('contacts', contactId, auth.id))) {
       return json({ error: 'Linked contact not found.' }, 404);
     }
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO notes (id, owner_id, lead_id, contact_id, title, content, category, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(id, auth.id, leadId, contactId, title, content, category, now);
-    const created = db
+    const created = (await db
       .prepare('SELECT * FROM notes WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     return json({ note: mapNoteRow(created) }, 201);
   }
 
   if (!id || method !== 'DELETE') return null;
-  const info = db
+  const info = await db
     .prepare('DELETE FROM notes WHERE id = ? AND owner_id = ?')
     .run(id, auth.id);
-  return info.changes
+  return info.rowsAffected
     ? json({ ok: true })
     : json({ error: 'Note not found.' }, 404);
 }
@@ -894,12 +840,12 @@ async function handleTasks(
   id: string | undefined,
   method: string
 ): Promise<Response | null> {
-  const auth = getAuthenticatedUser(request, method !== 'GET');
+  const auth = await getAuthenticatedUser(request, method !== 'GET');
   if (isResponse(auth)) return auth;
-  const db = getDb();
+  const db = await getDb();
 
   if (!id && method === 'GET') {
-    const rows = db
+    const rows = await db
       .prepare(
         'SELECT * FROM tasks WHERE owner_id = ? ORDER BY completed ASC, due_date ASC'
       )
@@ -935,16 +881,16 @@ async function handleTasks(
         400
       );
     }
-    if (leadId && !ownsRelatedRecord('leads', leadId, auth.id)) {
+    if (leadId && !(await ownsRelatedRecord('leads', leadId, auth.id))) {
       return json({ error: 'Linked lead not found.' }, 404);
     }
-    if (contactId && !ownsRelatedRecord('contacts', contactId, auth.id)) {
+    if (contactId && !(await ownsRelatedRecord('contacts', contactId, auth.id))) {
       return json({ error: 'Linked contact not found.' }, 404);
     }
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       `INSERT INTO tasks (id, owner_id, lead_id, contact_id, title, description, due_date, priority, completed, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
@@ -960,20 +906,20 @@ async function handleTasks(
       now,
       now
     );
-    const created = db
+    const created = (await db
       .prepare('SELECT * FROM tasks WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     return json({ task: mapTaskRow(created) }, 201);
   }
 
-  if (!id || !ownsRelatedRecord('tasks', id, auth.id)) {
+  if (!id || !(await ownsRelatedRecord('tasks', id, auth.id))) {
     return json({ error: 'Task not found.' }, 404);
   }
 
   if (method === 'PATCH') {
-    const existing = db
+    const existing = (await db
       .prepare('SELECT * FROM tasks WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     const body = await readBody(request);
     const title =
       typeof body.title === 'string' ? body.title.trim() : String(existing.title);
@@ -1003,22 +949,22 @@ async function handleTasks(
       );
     }
     const now = new Date().toISOString();
-    db.prepare(
+    await db.prepare(
       `UPDATE tasks
        SET title = ?, description = ?, due_date = ?, priority = ?, completed = ?, updated_at = ?
        WHERE id = ? AND owner_id = ?`
     ).run(title, description, dueDate, priority, completed, now, id, auth.id);
-    const updated = db
+    const updated = (await db
       .prepare('SELECT * FROM tasks WHERE id = ? AND owner_id = ?')
-      .get(id, auth.id) as Record<string, unknown>;
+      .get(id, auth.id)) as Record<string, unknown>;
     return json({ task: mapTaskRow(updated) });
   }
 
   if (method === 'DELETE') {
-    const info = db
+    const info = await db
       .prepare('DELETE FROM tasks WHERE id = ? AND owner_id = ?')
       .run(id, auth.id);
-    return info.changes
+    return info.rowsAffected
       ? json({ ok: true })
       : json({ error: 'Task not found.' }, 404);
   }
